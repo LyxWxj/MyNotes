@@ -4,11 +4,11 @@ type: Note
 
 # Travel Through vLLM-rlt
 
-> **代码基准 Commit：** `ce200f0d2085fb041c66691245e29aef2a9ed714`（提交时间：`2026-11-20T18:26:24+08:00`）
+> **代码基准 Commit：** `4821d47cec92aa1d7d2ec4be5f589d19b2794ae3`（提交时间：`2026-11-24T16:04:48+08:00`）
 >
-> **笔记核对时间：** `2026-11-23 13:40:20 +0800`（Asia/Shanghai）
+> **笔记核对时间：** `2026-11-29 20:39:41 +0800`（Asia/Shanghai）
 >
-> **范围：** 当前本地检出；已跟踪文件相对上述 commit 无修改。本地还有未跟踪文件，见目录树下方说明。
+> **范围：** 当前本地检出；已跟踪文件已同步到上述 commit，并核对了旧基准以来的运行时变更。本地未跟踪文件不纳入本次代码基准。
 
 ## 仓库目录结构
 
@@ -23,10 +23,10 @@ vllm-rlt/
 │   ├── entrypoints/           # 离线 LLM/CLI、单 stage/PD 服务入口、公共参数和 chat 模板
 │   ├── kernels/               # Torch/Triton/Flash/Ascend attention、KV、routing 等算子
 │   ├── layers/                # 模型共用的 normalization 和 rotary embedding
-│   ├── models/                # Ouro、Nanbeige、Huginn、Dory 与 ModelConfig/加载分发
+│   ├── models/                # Ouro、Nanbeige、Huginn、Dory、Inkling 2 Mini 与 ModelConfig/加载分发
 │   ├── pd/                    # prefill/decode coordinator、NIXL connector/transport 和配置
 │   ├── serving/               # HTTP 协议、aiohttp server、请求 channel 和 engine 线程
-│   ├── worker/                # Executor/ModelRuntime、runner、sampler、graphs、buffers、自推测
+│   ├── worker/                # Executor/ModelRuntime、runner、sampler、graphs、packed/pipeline graph、warmup、buffers、自推测
 │   ├── config.py              # cache、scheduler、exit、execution、speculative 配置
 │   ├── request.py             # Request/phase、执行描述和 RequestOutput
 │   ├── sampling_params.py     # 每请求采样、循环深度及优先级参数
@@ -62,6 +62,10 @@ vllm-rlt/
 └── CHANGELOG.md / CONTRIBUTING.md / LICENSE / NOTICE
 ```
 
+## 本次更新摘要
+
+本次笔记基于 `4821d47`，相对旧基准覆盖了 Inkling 2 Mini 的固定/可变循环模型、异步 Pipeline speculative、受限的 mixed prompt/speculative batch、Packed/Pipeline CUDA Graph、自适应 wavefront prefill，以及对应的 KV 元数据和启动流程变化。详细说明见[本次仓库更新](<Travel Through vLLM-rlt/12-repository-updates-2026-11.md>)。
+
 ## 文件索引
 
 按阅读链路拆分后的章节如下：
@@ -77,3 +81,4 @@ vllm-rlt/
 - [Runtime：Executor.submit](<Travel Through vLLM-rlt/09-runtime-submit.md>)
 - [Runtime：update 与状态推进](<Travel Through vLLM-rlt/10-runtime-update.md>)
 - [Runtime：生命周期、验证与阅读入口](<Travel Through vLLM-rlt/11-runtime-lifecycle-and-validation.md>)
+- [本次更新：Inkling 2 Mini、异步 Pipeline 与 Wavefront](<Travel Through vLLM-rlt/12-repository-updates-2026-11.md>)

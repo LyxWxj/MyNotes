@@ -22,6 +22,23 @@ Executor.submit(scheduled_batch):
 
 `scheduled_batch` 保留本次调度选中的请求和 phase，供结果交付时按行对应。`ExecutionBatch` 描述要跑的模型操作，Runner 再据此准备输入和 KV metadata。
 
+**`Executor.submit_mixed_speculative()`**
+
+```text
+Executor.submit_mixed_speculative(speculative, prompt):
+	-> build_execution_batch(prompt, total_ut_steps)
+	-> with runner.prepare_mixed_recurrent(batch) as prepared
+		-> 在 core_stream 上等待该 prompt 请求的前序 event
+		-> prepare_on_gpu() 绑定 prompt hidden 和 KV metadata
+		-> speculation.submit(speculative, prompt=(runner, prepared))
+			-> async pipeline 的 RECURRENT step 合并 speculative metadata 与 prompt metadata
+			-> 一次 RECURRENT forward 同时推进两类 rows
+			-> finish_mixed_recurrent() 保存 prompt hidden，并排入其余 prompt depth
+		-> 返回 speculative round ticket
+```
+
+prompt 输入在 `prepare_mixed_recurrent()` 的 context manager 中保持租用，直到 joined Core 完成读取；其 event 更新 prompt request 的 `ModelRunner.events`。prompt progress 由 `_update(prompt, None)` 推进，speculative round 仍要等 copy/readback 后由 `_collect_speculative()` 按 round 顺序交付，因此两个子批共享执行但保留各自的 scheduler 生命周期。
+
 **`ModelRunner.submit()` 的准备与收尾**
 
 ```text

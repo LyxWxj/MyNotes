@@ -10,6 +10,8 @@ StageEngine._update(batch, result, delivered=False):
 	-> return self._apply_update(update)
 ```
 
+mixed pipeline 的 update 分成两条生命周期：prompt 子批调用 `_update(prompt, None)`，只利用其 completion event 推进 wavefront/prefill 和 connector；speculative 子批调用 `update_after_submission()`，创建 round 的 output placeholder，并由后续 ticket collect 触发 `update_from_output()`。两者共享一次调度选择，但不能用 prompt 的 completion event 代替 speculative 的结果交付 event。
+
 #### `StageEngine._apply_update`
 
 ```text

@@ -15,6 +15,8 @@ SchedulerOutput
        -> ModelRunner.submit(SchedulerOutput, batch=ExecutionBatch)
 ```
 
+`Executor.submit_mixed_speculative()` 是 StageEngine 为 mixed speculative batch 走的专用入口：它把 prompt recurrent 子批绑定为 `ExecutionBatch`，再交给 `ModelRunner.prepare_mixed_recurrent()` 和 speculative runner 联合执行。普通 mixed batch 仍走 `Executor.submit()` 的常规 `ExecutionBatch` 路径。
+
 `build_execution_batch()` 的绑定：
 
 |内容|来源|

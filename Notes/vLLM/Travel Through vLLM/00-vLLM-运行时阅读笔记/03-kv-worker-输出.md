@@ -1,110 +1,222 @@
-## 6. KV cache：prefix hit、分配、写入和回收
+## 请求准入与 frontend 状态
 
-### 6.1 cache manager 与 block pool 的分层
+这一页把“请求还没有进入 scheduler 之前发生什么”讲清楚。这里的 RequestState 不是 vllm/v1/request.py 里的 scheduler Request；前者属于 frontend，后者属于 EngineCore。
 
-`KVCacheManager` 位于 `vllm/v1/core/kv_cache_manager.py:L130-L226`。它通过 coordinator 统一多个 KV group，持有 `BlockPool`、watermark、KV event metadata 和 null block。`get_computed_blocks()` 在 `L278-L340` 查询最长 prefix hit；prefix cache 关闭时直接返回空，命中时会按最后 token recompute 边界、shared prefix 和 connector 外部 KV 约束返回 block wrapper。
+### 1. LLM.generate 的公共语义
 
-`BlockPool` 位于 `vllm/v1/core/block_pool.py:L107-L174`：
+LLM.generate() 在 vllm/entrypoints/llm.py:431-495：
 
-- `blocks` 是物理 block 对象；
-- `free_block_queue` 按 eviction 顺序保存可分配/可淘汰 block；
-- `cached_block_hash_to_block` 负责 hash → cached block 查找；
-- `null_block` 表示没有 backing storage 的逻辑占位。
+~~~text
+generate(prompts, sampling_params, ...)
+  -> 检查 runner_type == generate
+  -> None sampling params -> get_default_sampling_params()
+  -> _run_completion(...)
+       -> 批量标准化 prompts / params / LoRA / priority
+       -> 为每条输入分配 request id
+       -> LLMEngine.add_request(...)
+       -> 反复 LLMEngine.step()
+       -> 收集完成的 RequestOutput
+       -> 按输入顺序返回
+~~~
 
-`cache_full_blocks()`（`block_pool.py:L203-L329`）在 full block 的 hash metadata 完整后写入 prefix-cache map，并可产生 KV events。因而“缓存命中”是 block metadata/residency 的属性，不代表本步一定要执行 forward。
+generate() 的 API 文档说，多个 prompt 会作为一个 batch 交给 engine；“自动 batching”不是 frontend 一次性把所有 token 送进 GPU，而是把请求逐个 admission 到 EngineCore，之后由 Scheduler 按 token 和 KV 容量重组 batch。
 
-### 6.2 allocate 与 worker 的零填充/CoW 协议
+enqueue() 在 llm.py:497-545 只入队并返回 request IDs；wait_for_completion() 在 llm.py:562-585 负责调用 _run_engine() 消费当前队列。这个接口适合区分“请求已被 frontend 接收”和“引擎已产生最终输出”。
 
-`KVCacheManager.allocate_slots()` 从 `kv_cache_manager.py:L391` 起协调各 KV group 的可用 slots；单类型 manager 的具体分支在 `single_type_kv_cache_manager.py:L379-L535`：
+### 2. LLMEngine.add_request 的四个动作
 
-- local prefix hit 的 block 会先 `touch`，让 ref count 跟随 request；
-- external computed tokens 会分配承接远端 KV 的 blocks；
-- partial prefix hit 会申请私有 CoW block，把共享 tail 复制后再继续写；
-- 新 block ID 会记录到 `new_block_ids`，交给 worker 在 forward 前清零。
+LLMEngine.add_request() 在 vllm/v1/engine/llm_engine.py:231-321：
 
-`SchedulerOutput` 对这两个操作有明确顺序说明（`sched/output.py:L312-L318`）：先清零 `new_block_ids_to_zero`，再应用 `kv_cache_block_copies`。`GPUModelRunner.update_requests()`（`vllm/v1/worker/gpu/model_runner.py:L1376-L1410`）也按这个顺序写 block table；所以 scheduler 不能把“分配”理解成“内容已经可读”。
+1. 检查外部 request_id 类型和 EngineCoreRequest 的 ownership；
+2. 如果输入是 raw prompt/EngineInput，调用 InputProcessor.process_inputs()；
+3. 注册 LoRA、应用 watermark、分配内部 request ID；
+4. 先更新 OutputProcessor，再调用 EngineCoreClient.add_request()。
 
-**不变量（源码事实 + 运行时归纳）：**
+最后一点决定了错误处理：frontend 已经知道 request，但 EngineCore 可能因为 pause、shutdown、KV connector 或 validation 拒绝它。OutputProcessor 需要保留这条 request state，直到它收到正常输出、error 或 abort。
 
-```text
-block 被分配 ≠ KV 已写入
-block 被 prefix hit ≠ 本步无需检查 request frontier
-CoW copy 被排队 ≠ copy 已完成
-request finished ≠ block 可以立即回 free queue
-```
+对于 n == 1，LLMEngine 只建立一个 RequestState；对于 n > 1，它建立 ParentRequest，并把 sampling params fan-out 到 child requests。parent 负责把多个 child 的结果重新组合，EngineCore 看到的是 child request ID，而不是把 n 当作一个 GPU row。
 
-### 6.3 延迟释放与物理安全边界
+### 3. InputProcessor：从 prompt 到 EngineCoreRequest
 
-scheduler 的 `_free_request_blocks()` 在 `scheduler.py:L3267-L3284` 检查 `request.last_sched_seq <= processed_step_seq`。如果一个可能仍在 GPU step 或异步 KV connector 中使用的 block 尚未越过 fence，scheduler 会从 request 中摘出 block，放进 `deferred_frees`；等后续 output completion 推进 `processed_step_seq` 后才真正交给 `KVCacheManager.free()`。`KVCacheManager.free()` 位于 `kv_cache_manager.py:L641-L665`，最终落到 block pool 的 free 逻辑。
+InputProcessor 在 vllm/v1/engine/input_processor.py:41-84 初始化时保存 model/cache/scheduler/spec/structured-output 配置，并创建 process_inputs_async。后者通过 renderer 的线程池运行 blocking tokenization 和 multimodal preprocessing。
 
-connector 可能进一步延长这个生命周期：`_free_request()`（`scheduler.py:L3220-L3252`）先调用 KV/EC connector 的 `request_finished()`，再释放 encoder cache，最后根据 connector 是否仍要写 block 决定是否延迟 free。这正是“请求逻辑上结束”与“物理 KV storage 可复用”之间的边界。
+process_inputs() 在 input_processor.py:367 起，核心阶段是：
 
-## 7. Worker 与 GPU：提交、stream、采样和输出可见性
+~~~text
+process_inputs(request_id, prompt, params, ...)
+  -> _validate_params(params, supported_tasks)
+  -> _validate_lora(lora_request)
+  -> 校验 data_parallel_rank
+  -> raw Prompt:
+       parse_model_prompt()
+       renderer.render_cmpl()/render_chat()
+  -> split_enc_dec_input(engine_input)
+  -> current_platform.validate_request()
+  -> _validate_model_inputs()
+  -> 提取 prompt_token_ids / prompt_embeds / mm_features
+  -> 组装 EngineCoreRequest
+  -> assign_request_id() 前保留 external_req_id
+~~~
 
-### 7.1 GPU worker 的职责
+输入可能是纯 token IDs、prompt embeds、encoder-decoder 分离输入或 multimodal input。InputProcessor 负责验证和结构化，Scheduler 不再负责 tokenizer 或 chat template。
 
-`GPUWorker.execute_model()` 位于 `vllm/v1/worker/gpu_worker.py:L1501-L1564`。在每次 forward 前，它会等待上一轮 pipeline send handle，防止新 forward 覆盖仍被通信读取的 buffer；非首个 PP rank 接收 intermediate tensors；调用 `model_runner.execute_model()`；非末端 PP rank 以 non-blocking send 发送 intermediate tensors，并保存 handles 到下一步等待。
+### 4. request ID 的双层映射
 
-这条等待链说明 pipeline parallelism 中有两个独立 completion：GPU forward 的结果可供下一阶段读取，通信 buffer 的 send completion 才允许本 rank 重用同一 storage。
+assign_request_id() 会把用户给的 ID 放进 external_req_id，再默认生成带随机后缀的内部 request_id。OutputProcessor 维护：
 
-### 7.2 ModelRunner 的单步生命周期
+| 状态 | 作用 |
+| --- | --- |
+| request_states[internal_req_id] | 当前 frontend output/detokenizer/queue |
+| external_req_ids[external_id] | 一个外部 ID 对应的一个或多个内部 child |
+| parent_requests[parent_id] | n>1 的 child 生命周期 |
+| Request.request_id | EngineCore/Scheduler 的内部 key |
 
-`GPUModelRunner.execute_model()` 在 `vllm/v1/worker/gpu/model_runner.py:L1865-L2020`，可拆成：
+用户调用 abort(external_id) 时，OutputProcessor 可以展开到多个内部 child；EngineCore 只收到内部 IDs。反过来，EngineCoreOutput 只带内部 ID，OutputProcessor 再恢复外部 API 语义。
 
-```text
-begin draft step
-→ finish/free 旧 worker request states
-→ add/update 本步 request states、block tables、LoRA、encoder cache
-→ 清零新 block、应用 staged CoW
-→ connector.begin_step
-→ DP sync / CUDAGraph dispatch
-→ prepare_inputs + prepare_attn
-→ model forward
-→ last PP rank sampler
-→ AsyncOutput 记录 D2H copy event
-→ postprocess request state
-→ speculative proposer 生成下一轮 drafts
-→ connector.post_forward / finalize_step
-```
+### 5. scheduler Request 的输入边界
 
-`finish_requests()`（`model_runner.py:L1286-L1300`）在 worker 侧删除 finished/preempted request state；`add_requests()`（`L1315-L1375`）建立新 request state；`update_requests()`（`L1376-L1410`）更新 computed token 和 block table。worker 的 request state 是执行缓存，不是 scheduler 的唯一事实来源；每一步由 `SchedulerOutput` 增量同步。
+EngineCore.add_request() 在 vllm/v1/engine/core.py:553-598 接收的已经是 vllm/v1/request.py:63 的 Request，而不是 frontend 的 EngineCoreRequest。它会：
 
-### 7.3 AsyncOutput：GPU stream 与 Python 输出的可见性
+~~~text
+EngineCoreClient preprocess
+  -> EngineCoreRequest
+  -> EngineCore.add_request()
+       -> Request.from_engine_core_request(...)
+       -> scheduler.add_request(request)
+       -> if abort_immediately:
+              scheduler.finish_requests(...)
+~~~
 
-`AsyncOutput` 位于 `vllm/v1/worker/gpu/async_utils.py:L117-L248`。它保留 GPU tensor 引用，在 `output_copy_stream` 上等待 `main_stream`，把 sampled IDs、logprobs、nan count、draft/verified count 等异步拷到 CPU，并记录 blocking `copy_event`。`get_output()` 在 `L192-L248` 先 synchronize 这个 event，再把 NumPy 数据转换为 `ModelRunnerOutput`。
+EngineCore 会检查 pooling task、kv_transfer_params、ec_transfer_params 是否有对应 connector。没有 connector 时只发 warning，request 仍可继续，只是 transfer 参数被禁用。
 
-因此：
+### 6. Request 里哪些字段是 scheduler 的事实
 
-- `AsyncOutput` 被构造：D2H copy 已提交，但 Python 还不能读取结果；
-- `AsyncOutput.get_output()` 返回：CPU 侧采样结果可读取；
-- scheduler 收到 output：逻辑状态开始推进；
-- deferred KV/PP/connector work 结束：物理资源才达到可复用条件。
+Request.__init__() 在 vllm/v1/request.py:65-260，关键字段可以按阶段分组：
 
-这也是为什么 `EngineCore.step()` 必须等待 future，或者在 batch queue 中把 future 保留到最老 batch 完成；仅看“worker 方法已返回”不能推出“所有输出和通信都完成”。
+| 字段 | 语义 | 更新者 |
+| --- | --- | --- |
+| prompt_token_ids / prompt_embeds | 输入 payload | admission，streaming update |
+| output_token_ids | 已提交到逻辑输出的 token | Scheduler.update_from_output |
+| num_computed_tokens | scheduler 的逻辑 frontier | schedule/update/spec rollback |
+| num_in_flight_tokens | 已提交但尚未消费 output 的 token | schedule/update |
+| num_output_placeholder_steps | 异步/Spec 输出占位 | schedule/update |
+| last_sched_seq | 最近一次 schedule 的 fence 序号 | schedule/free |
+| spec_token_ids | 下一轮要验证的 draft | worker postprocess/scheduler |
+| status | WAITING/RUNNING/PREEMPTED/finished | Scheduler |
+| kv_transfer_params | connector 的 transfer context | admission/scheduler/connector |
+| streaming_input / input_chunk_queue | 可恢复输入流 | frontend 和 scheduler |
 
-## 8. 输出路径：从 token ID 到用户可见文本
+num_tokens_with_spec 和 get_max_cache_hit_length() 在 request.py:342-382。前者把 draft token 纳入可调度长度，后者保留最后一个 token 作为重新计算边界，避免 prefix hit 把最后一个需要 logits 的位置当成已经完成。
 
-`OutputProcessor` 定义在 `vllm/v1/engine/output_processor.py:L554-L665`。`add_request()`（`L666-L730`）建立 `RequestState`、外部 ID 到内部 ID 的映射、detokenizer 和可选的 async queue。`process_outputs()`（`L731` 起）是唯一遍历完整 `EngineCoreOutputs` batch 的 frontend 函数：
+### 7. AsyncLLM.add_request 的输入分支
 
-1. 找到对应 `RequestState`；已 abort 的输出直接忽略；
-2. 更新统计、KV/EC transfer metadata、routed experts 等辅助字段；
-3. 把新增 token ID 交给增量 detokenizer；
-4. 生成 `RequestOutput`/`PoolingRequestOutput`，同步模式返回列表，异步模式写入该 request 的 queue；
-5. 遇到 stop string 时返回 `reqs_to_abort`，让 EngineCore 真正从 scheduler 删除。
+AsyncLLM.add_request() 在 vllm/v1/engine/async_llm.py:411-560：
 
-`BaseIncrementalDetokenizer.update()` 与 `get_next_output_text()` 在 `vllm/v1/engine/detokenizer.py:L115-L225`：detokenizer 会保留可能属于 stop string 的尾部字符，避免先把 stop string 的前缀流给客户端。故 `finish_reason`/stop 判断在 scheduler 与 frontend 之间有两层：scheduler 以 token-level 条件结束，OutputProcessor 以文本-level stop string 再请求 abort/截断输出。
+| 输入类型 | 处理方式 | 是否阻塞 event loop |
+| --- | --- | --- |
+| EngineCoreRequest | 直接复用并校验 | 否 |
+| 已渲染 EngineInput | process_inputs() | 否 |
+| raw prompt | await process_inputs_async() | tokenization 在 renderer thread pool |
+| AsyncGenerator[StreamingInput] | _add_streaming_input_request() | 首段和后续 chunk 分开 admission |
 
-同步输出由 `LLMEngine.step()` 返回；异步输出由 `_run_output_handler()`（`async_llm.py:L870-L965`）完成：
+方法先检查 engine 是否 dead、tracing、pooling 和 prompt_logprobs 兼容性，再分配内部 ID、启动 output_handler、创建 RequestOutputCollector，最后把 request 加到 OutputProcessor 和 EngineCore。
 
-```text
-await engine_core.get_output_async()
-→ 按 VLLM_V1_OUTPUT_PROC_CHUNK_SIZE 切片
-→ invalidate multimodal cache miss
-→ output_processor.process_outputs()
-→ 把 RequestOutput 放入各自 queue
-→ abort stop-string 完成的 request
-→ 更新 scheduler stats / logger
-```
+### 8. streaming input 的两层队列
 
-`AsyncLLM.generate()` 只消费自己的 queue（`async_llm.py:L803-L816`），所以一个大 batch 的 output processing 被切片后可以在 chunk 之间让出 event loop。
+Streaming input 同时存在两个 queue：
 
+1. frontend 的 input_chunk_queue：后续 prompt chunk 尚未应用，或者当前 chunk 仍在输出；
+2. EngineCore 的 scheduler waiting/running queue：当前已确认的 token 输入是否等待 KV 和 model execution。
+
+OutputProcessor._update_streaming_request_state() 在 output_processor.py:687 起会区分：
+
+~~~text
+resumable=True
+  -> apply immediately if previous chunk finished
+  -> otherwise append StreamingUpdate to input_chunk_queue
+
+resumable=False
+  -> mark last chunk final
+  -> if engine already finished, emit STREAM_FINISHED
+  -> otherwise let current request finish before final close
+~~~
+
+因此一个外部 streaming session 可以只有一个稳定的内部 request ID，多个 input chunk 通过 update message 继续向同一 Request 追加，而不是创建全新的 KV context。
+
+### 9. OutputProcessor 的 frontend state
+
+OutputProcessor 在 output_processor.py:554-665。add_request() 在 L666-L730 建立 RequestState：
+
+~~~text
+OutputProcessor.add_request(request, prompt, parent, index, queue)
+  -> if request_id exists:
+       _update_streaming_request_state()
+  -> else:
+       RequestState.from_new_request(...)
+       request_states[internal_id] = state
+       parent_requests / external_req_ids 更新
+       detokenizer / output queue 建立
+~~~
+
+RequestState 持有 tokenizer、detokenizer、stream interval、lora state、finish state 和 optional queue。它不持有 KV blocks，也不能决定下一次 GPU batch。
+
+### 10. AsyncLLM.generate 的取消语义
+
+AsyncLLM.generate() 在 async_llm.py:740-868：
+
+~~~text
+q = await add_request(...)
+while not finished:
+  out = q.get_nowait() or await q.get()
+  yield out
+
+CancelledError / GeneratorExit / validation error / unexpected error:
+  await abort(q.request_id, internal=True)
+finally:
+  q.close()
+~~~
+
+abort() 在 async_llm.py:967-978 先让 OutputProcessor.abort_requests() 产生最终 abort output，再 await engine_core.abort_requests_async()。两边必须都做：只清 scheduler 会让 frontend queue 等不到结束；只清 frontend 会让 GPU/KV 仍继续消耗资源。
+
+### 11. n>1 的 parent/child 状态
+
+n>1 的处理链路是：
+
+~~~text
+external request id
+  -> ParentRequest
+  -> child request 0..n-1
+       -> each has own internal id
+       -> each enters Scheduler independently
+       -> each may finish/abort at a different step
+  -> OutputProcessor gathers child outputs
+  -> parent-level RequestOutput returned
+~~~
+
+child scheduler request 的 KV prefix 可以相同，也可以因为 sampling state、LoRA、cache salt 不同而产生不同 hash。不要把 n>1 理解成“同一个 block table 加一个 batch 维度”；它是多 request 的 admission。
+
+### 12. 准入失败的路径
+
+失败可能发生在不同 owner：
+
+| 失败位置 | 例子 | 需要清理 |
+| --- | --- | --- |
+| InputProcessor | 输入格式、LoRA、prompt embeds、平台约束 | renderer MM cache invalidation |
+| EngineCore admission | paused/shutdown、pooling task、connector 缺失 | frontend RequestState、错误输出 |
+| Scheduler admission | block capacity、priority policy、remote KV 未完成 | waiting state 或 error |
+| worker execute | model/collective/CUDA error | EngineCore failed、所有 async queue |
+| OutputProcessor | detokenize/stop parser | request state、child/parent mapping |
+
+InputProcessor 在输入验证异常时会把已排入 renderer 的 multimodal cache miss hash 重新 invalidation（input_processor.py:367 起）。这一步属于 frontend cache cleanup，不能由 Scheduler 代替。
+
+### 13. 这一页的验证入口
+
+静态阅读后，适合用真实入口验证：
+
+- tests/v1/streaming_input：同一 request 的 input chunk 和 final close；
+- tests/v1/engine：LLMEngine add/abort/output processor；
+- tests/v1/async_engine：AsyncLLM queue、取消和 EngineDeadError；
+- tests/v1/entrypoints 或 OpenAI server 测试：外部 ID、n>1、stop string、streaming output；
+- tests/v1/worker：EngineCoreRequest 到 SchedulerOutput 的真实构造。
+
+本页没有执行这些测试，也没有启动 tokenizer 或服务。

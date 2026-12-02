@@ -211,3 +211,12 @@ register_afd() 注册的模型别名把同一个架构导向不同的 AFD wrappe
 
 这些是从当前源码调用关系和设计文档归纳出的运行时不变量；设备级 rank、graph 和通信能力仍需结合实际启动参数和对应 E2E 验证。
 
+
+## 9. 当前提交的 NPU FFN 启动修复
+
+本次同步到的 HEAD 是 e4ddab1。该提交修复了一个很具体的启动边界：API 启动期间 EngineCore 会发送 reset_mm_cache utility RPC；继承自 NPUWorker 的默认处理会把 RPC 转给 FFN model runner，而 FFN runner 是 activation-only runner，没有 multimodal cache 接口，因而触发 AttributeError。
+
+当前 AFDNPUFFNWorker 在 afd_plugin/v1/worker/npu/ffn_worker.py 中直接实现 reset_mm_cache()，以 no-op acknowledge 结束 RPC。这个处理同时覆盖同步和异步 connector，因为两者都使用同一个 NPU FFN worker；tests/unit/v1/worker/test_npu_runtime.py 增加了启动 RPC 回归测试。
+
+这说明“FFN 不拥有 multimodal/KV cache”不仅是架构描述，也需要在 vLLM 的 utility RPC 边界上显式实现。阅读其他 vLLM worker RPC 时，应先确认它是否假设了 Attention 或 multimodal model 的状态。
+

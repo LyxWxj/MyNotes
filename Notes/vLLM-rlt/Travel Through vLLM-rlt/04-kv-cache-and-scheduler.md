@@ -65,9 +65,7 @@ metadata_builder = cache_manager.metadata_builder  # property 返回 MetadataBui
 
 `KVCacheManager` 负责 allocation/free/growth、page tables、written-prefix 校验、
 
-prefix cache、transfer lease 和 snapshot/restore。`MetadataBuilder` 只构造
-
-`KVMetadata`/`DeviceKVMetadata`，不接管 KV ownership。
+prefix cache、transfer lease 和 snapshot/restore。`MetadataBuilder` 只构造 `KVMetadata`/`DeviceKVMetadata`，不接管 KV ownership。Inkling 的 `MixedRecurrentKVMetadata` 合并 speculative/decode rows 与 host-planned prompt rows，`PackedKVRange` 描述 packed query 的写入范围；interleaved KV 与辅助卷积历史的 allocation 仍由 `KVCacheManager` 规划。
 
 
 ##### KV 页分配、增长与回收
@@ -139,13 +137,19 @@ phase。`loop_count` 描述这次提交实际包含的 recurrent stages。
 |prefill-only stage|`PromptOnlyPolicy`；是否 staged 取决于 wavefront 配置|
 |普通 atomic + refill/no-refill|`RefillPolicy` / `NoRefillPolicy`|
 |staged prefill|`SplitPrefillPolicy`，当前只实现 refill 顺序|
-|`mode="mixed"`|`MixedPolicy`，可混合兼容的 prompt/recurrent work，但拒绝 speculative|
+|`mode="mixed"`|`MixedPolicy`，普通情况下混合 prompt/recurrent work；满足 native Inkling async pipeline 约束时也可混合 speculative rows|
 |speculative config|`SpeculativePolicy`，prompt 阶段是否 staged 仍由 wavefront 配置决定|
 
 > [!info] Atomic Prefill vs Staged/Wavefront Prefill
 > - 默认普通路径：进入 `PREFILL`，每个 prompt chunk 的一次 `ExecutionBatch` 执行 prelude 和完整 recurrent depth；长 prompt 仍可分多个 chunk。
 > - staged 路径：依次进入 `PREFILLING_PRELUDE` 与 `PREFILLING_RECURRENT`；Runner 保存 chunk hidden，wavefront 可以让不同 chunk/depth 在窗口内重新组合。
-> - mixed 路径：可把兼容的 `PREFILLING_RECURRENT` 与 `RECURRENT` 放进同一批；配合 wavefront 还可合并兼容的 prompt/decode PRELUDE；speculative round 不进入 mixed batch。
+> - mixed 路径：可把兼容的 `PREFILLING_RECURRENT` 与 `RECURRENT` 放进同一批；在 native Inkling async pipeline 中，还可以把 prompt recurrent rows 与 speculative rows 作为两个子批提交，共享 token budget 和 core graph。
+
+##### Adaptive Wavefront Prefill
+
+`adaptive_wavefront_prefill` 只在 wavefront chunked prefill 下生效。请求进入 wavefront 时，根据未缓存 prompt 长度、当前 resident rows、可用 KV pages、storage depth 和 prompt owner 数选择 `prefill_chunk_size`；这个值在请求生命周期内保持不变。调度每一轮先让每个已就绪 depth 的请求获得一次机会，再用剩余行填充同一 depth 的相邻 chunk。
+
+调度器会把 queued decode 的下一页增长、speculative 的额外行和已有 prompt rows 一起计入上限。decode 有增长压力时，prefill 预算会收缩；只有预留了下一次 decode page，新的 wavefront chunk 才能被接纳。这样 adaptive 逻辑改变的是 chunk admission 和 batch 形状，不改变 `prefill_reclaimable_tokens` 只有在完整 depth 完成后才推进的语义。
 
 > [!info] RequestPhase 与 Operation
 > `RequestPhase` 描述 Scheduler 的请求工作；`Operation` 描述 ModelRuntime 的一次模型调用。Executor 负责把前者绑定为 `ExecutionBatch`，两者不混用。

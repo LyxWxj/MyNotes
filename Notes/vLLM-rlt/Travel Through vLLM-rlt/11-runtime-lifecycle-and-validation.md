@@ -33,8 +33,8 @@ benchmarks.gsm8k compare:
 |验证入口|看什么|
 |---|---|
 |`tests/test_scheduler_selection.py`、`tests/test_prefix_growth.py`、`tests/test_kv_cache.py`|组批选择、prefix 命中复用、KV 容量和页生命周期|
-|`tests/test_sampler.py`、`tests/test_speculative_sampling.py`、`tests/test_async_speculative_lifecycle.py`|采样分布、推测验收、异步取消和资源回收|
-|`tests/test_tensor_transfer.py`、`tests/test_submission_queue.py`、`tests/test_pd.py`|搬运与缓冲复用、PD 握手和传输生命周期|
+|`tests/test_sampler.py`、`tests/test_speculative_sampling.py`、`tests/test_async_speculative_lifecycle.py`、`tests/test_async_pipeline.py`|采样分布、推测验收、异步取消、pipeline 状态和资源回收|
+|`tests/test_tensor_transfer.py`、`tests/test_submission_queue.py`、`tests/test_prepared_kv.py`、`tests/test_cuda_graph.py`、`tests/test_split_prefill.py`、`tests/test_pd.py`|搬运与缓冲复用、prepared KV、Packed/CUDA Graph、wavefront、PD 握手和传输生命周期|
 |`benchmarks.cdb_runtime`|固定 toy workload 和 exit-depth trace，对照不同调度与设备提交配置，检查 token/depth 一致性|
 |`benchmarks.preemption`|冻结到达序列和 KV 预算，配对比较抢占开关，检查 token/depth 一致性，并按优先级与长度看 TTFT/E2E|
 
@@ -49,8 +49,8 @@ benchmarks.gsm8k compare:
 |架构、stage owner 与执行边界|`docs/unified_execution.md`、`vllm_rlt/engine/stage_engine.py`|
 |admission、phase 和 mixed/wavefront 选择|`docs/scheduler.md`、`docs/split-prefill-wavefront.md`、`vllm_rlt/core/{scheduler,scheduling_policy}.py`|
 |KV 布局、prefix、transfer pin、FP8|`docs/kv_cache_walkthrough.md`、`docs/kv_layout_computation.md`、`docs/runtime.md`、`vllm_rlt/core/kv_cache_manager.py`|
-|自推测与异步生命周期|`docs/async-speculative.md`、`vllm_rlt/worker/{speculative,async_speculative}.py`|
+|自推测、异步 pipeline 与 graph|`docs/async-speculative.md`、`vllm_rlt/worker/{speculative,async_speculative,pipeline_graph,packed_graph}.py`|
 |HTTP/PD、设备限制|`docs/serving.md`、`docs/recipes/ouro_ascend.md`、`vllm_rlt/pd/`|
-|回归测试|`tests/test_scheduler_selection.py`、`tests/test_stage_engine.py`、`tests/test_serving.py`、`tests/test_async_speculative_random.py`、`tests/test_fp8_kv_cache.py`、`tests/test_dory*.py`、`tests/test_ascend*.py`|
+|回归测试|`tests/test_scheduler_selection.py`、`tests/test_stage_engine.py`、`tests/test_serving.py`、`tests/test_async_speculative_random.py`、`tests/test_async_pipeline.py`、`tests/test_split_prefill.py`、`tests/test_cuda_graph.py`、`tests/test_prepared_kv.py`、`tests/test_fp8_kv_cache.py`、`tests/test_dory*.py`、`tests/test_ascend*.py`|
 
 上述测试文件是阅读入口；本笔记的静态代码核对不代表已在 GPU/NPU 上重新运行这些测试，也不构成精度或性能结论。

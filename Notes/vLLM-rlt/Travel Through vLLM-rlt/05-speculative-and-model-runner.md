@@ -43,11 +43,12 @@ PipelineState(request)
 
 |资源/状态|内容|
 |---|---|
-|round buffers|2 个 `SpeculativeRoundBuffer`，保存 host/device page tables、compact result、lease 和 events|
+|round buffers|2 个 `SpeculativeRoundBuffer`，保存 host/device page tables、compact result、lease、events，以及 table version/shape/dirty 状态|
 |block state|GPU 上的 token/position slot table；CPU `token_start` 只用于容量上界|
 |pipeline state|GPU token/depth/hidden/candidate/active 数组；不依赖 CPU 每轮提交 token|
-|streams|compute stream 顺序执行；copy stream 复制 compact result 并产生 `copy_done`|
+|streams|input stream 负责 page table/plan 上传，compute stream 顺序执行，copy stream 复制 compact result 并产生 `copy_done`；输入 bank 通过 event 轮转|
 |ticket|`collect()` 等待 copy event，按 block/pipeline layout 返回 `ModelRunnerOutput`；`retire()` 释放 buffer lease|
+|pipeline graph|transition graph 只捕获设备状态转移；full graph 进一步捕获 dense decode round。形状、page capacity 或 mixed/sparse 条件不满足时回退到 stage graph/eager|
 |并发上限|最多两个未退休 round；后继 round 可在前一 round 交付前提交|
 
 **Async speculative CUDA Graph**
@@ -74,6 +75,14 @@ speculative_capture_sizes(execution, scheduler, config)
 
 允许 bucketed graph，而不是强制关闭 graph；显式过小的 row limit 只影响覆盖范围。
 
+
+##### 当前版本的异步 Pipeline 状态与 Graph
+
+异步 pipeline 把每个 request 的 token、depth、hidden、candidate 和 active 状态保存在设备侧。`pipeline_transition()` 在 transition graph 或 eager path 中完成一次 target decision：推进深度，判断 emitted/accepted/rejected，保留仍有效的后继，拒绝时从 target token 重启，并生成供 ticket 读回的 compact wire。这样 CPU 只负责按 round 顺序 collect 和提交 stop decision。
+
+输入页表和 packed routing 由两个可轮转的 input bank 承载。`table_versions`、`table_shape` 和 allocation identity 没变化时，新的 round 只复用设备页表；发生变化时，input stream 重新上传并通过 `inputs_ready` event 让 compute stream 等待。支持 UVA 时可以重叠 host staging 和上传，不支持时使用异步 copy。
+
+`PipelineTransitionGraphs` 适合只捕获状态更新；`PipelineRoundGraph` 还把 dense decode 的 prelude、recurrent、coda 和状态更新放进同一个 graph。mixed 或稀疏 batch 如果超出 graph bucket、page capacity 或 graph 可表达的布局，则回到 stage graph/eager，仍保持相同的设备状态推进和 ticket 交付协议。
 
 ##### SpeculativeRunner 的 round 执行
 
@@ -113,6 +122,7 @@ ModelRunner(model, cache_manager, configs..., staged_prefill)
   -> model.eval() + MetadataBuilder
   -> ModelRuntime + Sampler + shared RngRegistry
   -> optional RecurrentGraphs / boundary CodaGraphs / model-specific PreludeGraphs
+  -> optional PackedGraphs / mixed_graphs / PipelineRoundGraph
   -> StagedInputTensor + PackedMetadataBuffer
   -> SubmissionQueue + request state/readback slots
   -> CUDA streams + optional AsyncState
@@ -156,6 +166,7 @@ ModelRunner.submit() 按 loop_count 选择 core/boundary stream
 |---|---|
 |`core_stream`|recurrent loop 和包含 recurrent 的 PRELUDE；async speculative 也使用它|
 |`boundary_stream`|无 loop 的 PRELUDE/CODA、KV finalize；单流模式时与 core 复用|
+|`input_stream`|上传 page table、packed plan 和未变化输入 bank；输入未变化时复用已上传 table|
 |`copy_stream`|AsyncState routing、host/device metadata 和 async speculative result transfer|
 |`readback_stream`|sampling/gate/result 复制到 pinned host slot|
 |`capture_stream`|`RecurrentGraphs`/`DeviceRecurrentGraphs` 的 warmup 和 capture|

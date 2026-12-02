@@ -1,106 +1,221 @@
-## 4. EngineCore：输入队列、调度一步、输出一步
+## EngineCore、client 与 transport
 
-### 4.1 client 选择与 transport
+这一页把 frontend 与 inner loop 之间的 transport 单独拉出来。这样读 scheduler 时不会把 ZMQ queue、EngineCore input queue、GPU future 混成一种“队列”。
 
-`EngineCoreClient.make_client()` 在 `vllm/v1/engine/core_client.py:L111-L183` 中按两个布尔量选择：
+### 1. Client factory：三种调用形态
 
-- `multiprocess=False`：`InprocClient`，直接持有 `EngineCore`；
-- `multiprocess=True, asyncio=False`：`SyncMPClient`，同步阻塞读取 output queue；
-- `multiprocess=True, asyncio=True`：`AsyncMPClient`，异步读取 output socket。
+EngineCoreClient.make_client() 在 vllm/v1/engine/core_client.py:111-183 根据 multiprocess_mode 和 asyncio_mode 选择实现：
 
-`InprocClient.get_output()`（`core_client.py` 的 in-process 实现）直接调用 `engine_core.step_fn()`，再执行 `post_step()`。多进程 client 的 `_send_input()` 把 ADD/ABORT/UTILITY 等消息送到 EngineCore 进程，output socket 线程负责把 `EngineCoreOutputs` 或异常转回 frontend。
+| client | EngineCore 所在位置 | frontend 调用 | 输出读取 |
+| --- | --- | --- | --- |
+| InprocClient | 当前 Python 进程 | 直接调用 core.add_request | core.step_fn() 返回 |
+| SyncMPClient | 后台 EngineCore 进程 | ZMQ send | blocking output queue |
+| AsyncMPClient | 后台 EngineCore 进程 | await send | asyncio queue/task |
 
-`EngineCoreProc.run_engine_core()` 和 socket 线程位于 `vllm/v1/engine/core.py:L1328` 之后、`L2185-L2330` 附近：输入线程解码 ZMQ frame、完成 EngineCore ready handshake、把 request 放入 `input_queue`；输出线程把 output queue 中的结果编码发回 client。这里的队列是跨线程/跨进程缓冲，不等于模型已经完成。
+asyncio_mode=True 且 multiprocess_mode=False 会直接拒绝；当前实现不支持“同进程但 asyncio EngineCore”。
 
-### 4.2 busy loop 与普通 step
+### 2. InprocClient 的同步边界
 
-EngineCore 的主循环在 `core.py:L1801-L1887`：
+InprocClient 的核心方法在 core_client.py:392-455：
 
-```text
-_process_input_queue()
-    ↓
-_process_engine_step()
-    ├── scheduler.schedule()
-    ├── model_executor.execute_model(non_block=True)
-    ├── 等待/轮询结果
-    ├── scheduler.update_from_output()
-    └── output_queue.put(EngineCoreOutputs)
-```
+~~~text
+add_request(request)
+  -> preprocess_add_request(request)
+  -> EngineCore.add_request(request)
 
-普通 `EngineCore.step()` 位于 `core.py:L701-L735`：
+get_output()
+  -> outputs, model_executed = engine_core.step_fn()
+  -> engine_core.post_step(model_executed)
+  -> save last_step_model_executed
+  -> return output for engine index 0
 
-1. scheduler 没有 request 时返回空结果；
-2. `scheduler.schedule()` 生成 `SchedulerOutput`；
-3. `model_executor.execute_model(..., non_block=True)` 提交 worker；
-4. `_wait_for_output()` 等待 future；若 worker 返回 `None`，再调用 `sample_tokens()`；
-5. 先处理执行期间到达的 abort，再调用 `scheduler.update_from_output()`；
-6. 附加 iteration details 和 weight version，交给上层 output processor。
+abort_requests(ids)
+  -> engine_core.abort_requests(ids)
+~~~
 
-当 `max_concurrent_batches > 1` 时使用 `step_with_batch_queue()`（`core.py:L746-L871`）：先填充 future 队列，再阻塞等待最老的 batch；structured-output sampling 可能放进 `deferred_step`，避免等待 grammar output 时破坏 forward overlap。这个队列的语义是“已提交但尚未完全消费的 batch”，不是已完成 batch 列表。
+get_output() 返回前已经经过 step_fn；但 step_fn 内部是否使用 AsyncOutput、batch queue 或 PP send，仍由 EngineCore/worker 负责。Inproc 只消除了 transport latency，没有改变 scheduler 的状态机。
 
-### 4.3 GPU future 等待期间仍可处理控制消息
+### 3. SyncMPClient 的输入和输出队列
 
-多进程 EngineCore 的 `_wait_for_output()` 在 `core.py:L1942-L1969` 对支持 `poll()`/`wait_briefly()` 的 future 做短暂 spin；在 future 完成前，仍会处理 ADD、ABORT、FAIL、WAKEUP 等消息，其他消息暂存到 deferred input。这个设计把“模型正在算”与“控制面必须响应”分开：abort 可以先标记 scheduler/request 状态，最终 output 到达时由 scheduler 的 stale-output 分支丢弃或回收。
+SyncMPClient 在 core_client.py:988-1110 创建 output socket 线程。其 process_outputs_socket() 负责：
 
-## 5. Scheduler：把请求变成一张可执行的 batch
+1. 接收 EngineCore output frame；
+2. 解码 EngineCoreOutputs、utility output 或异常；
+3. 把结果放进 outputs_queue；
+4. 记录 ENGINE_CORE_DEAD 和 wave-complete 状态；
+5. 让 get_output() 在前台线程重新抛出后台异常。
 
-### 5.1 Request 的逻辑状态
+get_output() 在 core_client.py:1063-1073 是阻塞式的；如果 output socket 线程先发现异常，异常会沿 output queue 传到调用者。add_request() 和 abort_requests() 只负责发送消息：
 
-`vllm/v1/request.py:L63-L270` 的 `Request` 保存 prompt/generated token、`num_computed_tokens`、`num_in_flight_tokens`、`num_output_placeholders`、`last_sched_seq`、speculative token、multimodal 输入、KV transfer 状态和 streaming 状态。`num_tokens_with_spec` 与 `get_max_cache_hit_length()` 位于 `L342-L382`：前者把当前逻辑 token 加上 draft token，后者在 prefix hit 计算时保留最后一个 token 重新计算的边界。
+~~~text
+SyncMPClient.add_request
+  -> preprocess_add_request
+  -> _send_input(ADD, request)
+  -> if DP, mark engines_running / current wave
 
-`RequestStatus` 在 `request.py:L427-L475` 定义了 `WAITING`、`WAITING_FOR_REMOTE_KVS`、`WAITING_FOR_STREAMING_REQ`、`RUNNING`、`PREEMPTED` 以及 STOPPED/LENGTH/ABORTED/ERROR 等 finished 状态。状态名表达的是调度生命周期，不代表 GPU stream 已经停止。
+SyncMPClient.abort_requests
+  -> _send_input(ABORT, request_ids)
+~~~
 
-### 5.2 admission 队列与统一的 token frontier
+所以 send 成功只说明 control message 已进入 transport，不说明 scheduler 已经处理 request。
 
-`Scheduler.__init__()` 在 `vllm/v1/core/sched/scheduler.py:L96-L260` 创建：
+### 4. AsyncMPClient 的 output task
 
-- `waiting`：新请求或被抢占后重新等待；
-- `kv_holding_waiting`：本地/远端 KV 已有 ownership 但还不能运行；
-- `async_kv_waiting`：等待异步 connector load；
-- `deferred_waiting`：被结构化输出、pause 或其他条件延迟；
-- `running`：已经有 worker state、继续消耗 token budget 的请求。
+AsyncMPClient 在 core_client.py:1184-1390。第一次需要输出或添加请求时，_ensure_output_queue_task() 启动 process_outputs_socket() 协程：
 
-scheduler 的核心抽象不是一个固定的“prefill phase / decode phase”枚举。`schedule()` 的注释和实现（`scheduler.py:L702-L713` 起）让每个 request 追赶 `num_computed_tokens` 到 `num_tokens_with_spec`；因此 chunked prefill、普通 decode、prefix cache、speculative decoding、jump decoding 都可以由同一套 token budget 表达。`CachedRequestData.is_context_phase()` 只提供统计/worker contract 的上下文信息，并不是 scheduler 的全局模式切换。
+~~~text
+_ensure_output_queue_task()
+  -> create_task(process_outputs_socket())
+  -> receive ZMQ frames asynchronously
+  -> decode output / utility / exception
+  -> await output_queue.put(...)
 
-### 5.3 schedule() 的资源决策顺序
+get_output_async()
+  -> ensure task
+  -> await output_queue.get()
+  -> re-raise stored EngineCore exception
 
-`Scheduler.schedule()`（`scheduler.py:L702-L1816`）可按以下顺序阅读：
+add_request_async()
+  -> ensure task
+  -> send ADD frame
 
-```text
-计算本步 token budget / encoder budget / lookahead budget
-        ↓
-先处理 running：为已运行请求追加 token
-        ↓
-allocate_slots：命中本地/远端 KV，必要时申请新 blocks
-        ↓
-空间不足：按 policy 选择低优先级/后进入的 request preempt
-        ↓
-再处理 waiting：LoRA、prefix hit、KV connector、grammar、encoder
-        ↓
-生成 SchedulerOutput，并推进 sched_step_seq
-```
+abort_requests_async()
+  -> send ABORT frame
+~~~
 
-- running 请求的新增 token 受 `max_num_scheduled_tokens`、模型长度、encoder budget 和 speculative lookahead 限制；
-- `kv_cache_manager.allocate_slots()` 失败时，scheduler 会调用 `_preempt_request()` 释放候选请求的 KV blocks，再尝试当前 request；
-- waiting request 会先查本地 prefix cache，再处理 connector 的 remote match/async load；远端 KV 尚未到达时进入 `WAITING_FOR_REMOTE_KVS`，不会把未完成 load 当作可读的 GPU block；
-- `SchedulerOutput` 包含新请求完整 payload、旧请求 diff、每个 request 的 token 数、scheduled spec IDs、finished/preempted IDs、KV connector metadata、`new_block_ids_to_zero` 和 CoW copies（`vllm/v1/core/sched/output.py:L40-L95、L138-L191、L241-L325`）。
+AsyncLLM 的 per-request queue 不在这个 client 中。client 只知道 EngineCoreOutputs；OutputProcessor 再按 req_id 把结果分发到各个 RequestOutputCollector。
 
-### 5.4 preemption 与 stale output
+### 5. EngineCoreProc 启动
 
-`_preempt_request()` 在 `scheduler.py:L1831-L1877` 只处理 RUNNING request：释放或延迟释放 KV/encoder state，把 request 标为 `PREEMPTED`，回滚 computed/spec placeholder bookkeeping，然后插回 waiting。若同一个 request 在旧 batch 仍在 GPU 或 pipeline 中，scheduler 会记录 stale output token 数；`update_from_output()` 在 `L2404-L2427` 看到 stale output 时按策略丢弃，避免旧 batch 覆盖新状态。
+EngineCoreProc.run_engine_core() 在 vllm/v1/engine/core.py:1642-1775，负责在后台进程内：
 
-`_update_after_schedule()`（`scheduler.py:L1879-L1916`）会在提交后乐观增加 `num_computed_tokens` 和 `num_in_flight_tokens`，记录 `last_sched_seq`，并为 prefill chunk/encoder input 做 bookkeeping。这个“乐观推进”是调度层状态；实际 token 是否被接受、是否需要回滚，要等 worker output 回来。
+1. 初始化 distributed environment 和 DP rank；
+2. 构造 EngineCoreProc 或 DPEngineCoreProc；
+3. 启动 input/output socket 线程；
+4. 发送 ready response；
+5. 进入 run_busy_loop()；
+6. 在 shutdown 或异常时 drain、abort、释放 executor。
 
-### 5.5 output 如何推进逻辑进度
+后台进程有自己的 Python heap、model executor、Scheduler、KV block metadata 和 GPU context。frontend 传入的 EngineCoreRequest 需要满足 msgspec/pickle/NumPy frame 的跨进程传输约束；不能假设 frontend 的 Request 对象被共享。
 
-`update_from_output()` 在 `scheduler.py:L2334-L2660`：
+### 6. 输入 socket 到 input queue
 
-1. 用 worker 输出减少 `num_in_flight_tokens`；
-2. 跳过已 abort/finished 的 request，处理 KV load failure；
-3. 对 speculative request 计算 accepted/rejected 数；
-4. 把 rejected draft 从 `num_computed_tokens` 和 placeholders 中减回去；
-5. 追加 sampled token，判断 stop、length、repetition、structured-output 结束条件；
-6. 对继续运行的 request 重新入队，对完成的 request 生成 `EngineCoreOutput`。
+process_input_sockets() 在 core.py:2185-2290。它的责任是 transport，不是调度：
 
-因此一个 `EngineCoreOutput` 是“这个调度步对 frontend 可见的逻辑结果”，不是“所有相关 GPU memory 都已可回收”的证明。
+~~~text
+ZMQ input socket
+  -> decode request type and payload
+  -> ready handshake / client index
+  -> ADD: preprocess message -> input_queue.put((ADD, request))
+  -> ABORT: input_queue.put((ABORT, ids))
+  -> UTILITY: input_queue.put((UTILITY, call))
+  -> invalid request: output validation error
+  -> MM cache miss / frame error: return error without scheduler admission
+~~~
 
+真正改变 Scheduler 的函数是 EngineCore._handle_client_request()（core.py:1971-2003）：
+
+- ADD 先检查 shutdown/pause，再调用 EngineCore.add_request；
+- ABORT 调用 EngineCore.abort_requests；
+- UTILITY 在 EngineCore 内反射调用，结果回到 output queue；
+- EXECUTOR_FAILED 直接让 engine core 失败。
+
+input_queue 的 FIFO 只约束控制消息到达 EngineCore 的顺序。GPU step 运行期间，_wait_for_output() 可能把一部分 message 延后；因此“消息先发送”不代表“状态先更新”。
+
+### 7. output socket 到 frontend
+
+process_output_sockets() 在 core.py:2292 起，读取 EngineCore.output_queue，按 client index 和 output type 编码发送。输出内容包含：
+
+| 输出 | 典型来源 | frontend 消费者 |
+| --- | --- | --- |
+| EngineCoreOutput | Scheduler.update_from_output | OutputProcessor |
+| EngineCoreOutputs.scheduler_stats | Scheduler stats | LLMEngine / logger |
+| utility output | EngineCore utility call | API/control caller |
+| ENGINE_CORE_DEAD | worker/executor failure | AsyncLLM / server error path |
+
+输出 queue 里的 object 是已由 scheduler 生成的 CPU-side message；它仍可能包含 connector metadata 或 request status，但它不再拥有 GPU tensor 的访问权。
+
+### 8. EngineCore busy loop
+
+run_busy_loop() 在 core.py:1801-1812：
+
+~~~text
+while _handle_shutdown():
+  _process_input_queue()
+  publish pending client/DP counts
+  _process_engine_step()
+  publish counts / wave completion
+~~~
+
+_process_input_queue() 在 core.py:1827-1860：
+
+1. 先处理 deferred inputs；
+2. 如果没有 scheduler work，阻塞等待新的 input；
+3. 一次取出当前可见的 ADD/ABORT/UTILITY；
+4. 将 request 交给 _handle_client_request；
+5. 对 DP wave 维护 start/wave-complete 约束。
+
+_process_engine_step() 在 core.py:1869-1887：
+
+1. watchdog feed；
+2. 调用 step_fn；
+3. 将每个 engine output 放入 output_queue；
+4. 调用 post_step()，例如读取 worker draft tokens；
+5. scheduler 有请求但没有执行 token 时，短暂 sleep，避免 tight loop。
+
+### 9. shutdown state 和输入拒绝
+
+_handle_shutdown() 在 core.py:1894-1940 会区分：
+
+| 状态 | 新 ADD | 旧请求 | 退出条件 |
+| --- | --- | --- | --- |
+| RUNNING | 接受 | 正常推进 | 外部 shutdown |
+| SHUTDOWN_REQUESTED | 拒绝 | abort 或 drain，按 pause/shutdown 策略 | scheduler、batch queue、connector 无工作 |
+| SHUTDOWN | 不接受 | 不再调度 | 资源清理完成 |
+
+输入在 shutdown 期间被拒绝时，OutputProcessor 仍需要收到一个错误/finished 结果，否则 async generate() 会一直等待自己的 queue。
+
+### 10. wait for output 的控制面优先级
+
+EngineCoreProc._wait_for_output() 在 core.py:1942-1969。future 如果支持 poll/wait_briefly，代码会在短暂窗口内：
+
+~~~text
+future not ready
+  -> poll pending input
+  -> ADD / ABORT / FAIL / WAKEUP 立即处理
+  -> 其他控制消息进入 deferred_inputs
+  -> 超过 spin deadline 后等待 future
+future ready
+  -> future.result()
+~~~
+
+这解释了两个行为：
+
+1. client abort 可以在旧 GPU batch 完成前进入 Scheduler，旧 output 后续会按 request identity、finished status 和 stale token 规则丢弃；
+2. utility 或新 request 不一定在同一个 GPU step 内生效，它们先被接收，再在 safe point 参与下一次 schedule。
+
+### 11. DP wave 和 dummy batch
+
+LLMEngine.has_unfinished_requests_dp() 在 llm_engine.py:202-217 做跨 rank 聚合。如果当前 rank 没有本地 frontend request、但其他 DP rank 仍在跑，LLMEngine 设置 should_execute_dummy_batch。dummy batch 的目的只是让 DP collective/graph shape 对齐：
+
+~~~text
+DP rank A: real SchedulerOutput
+DP rank B: no local request -> dummy run
+DP rank C: real SchedulerOutput
+  -> all ranks enter collective
+  -> only real ranks produce request output
+~~~
+
+因此不能从“某个 rank 执行了 dummy model run”推断有用户 request 被采样，也不能把 dummy execution 计入 OutputProcessor 的 request count。
+
+### 12. 这一层的验证入口
+
+继续验证 transport 时，优先看 tests/v1/engine、tests/v1/streaming_input、tests/v1/async_engine，以及 core client 的 error/abort 测试。验证目标不是“queue 是否非空”，而是：
+
+- EngineCore death 是否传播到所有等待的 async generator；
+- ADD 后立即 ABORT 是否不会留下 frontend RequestState；
+- output queue 的 client index 是否保持请求归属；
+- DP wave-complete 是否能让所有 rank 安全离开 busy loop；
+- worker future 尚未完成时，控制消息是否按预期延后或立即生效。
+
+本页只做源码追踪，没有执行上述测试。

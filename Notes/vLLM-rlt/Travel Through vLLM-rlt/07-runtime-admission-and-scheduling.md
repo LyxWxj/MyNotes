@@ -137,6 +137,8 @@ class _Allocation:
 > 	def add(self, position: int)
 > 	def add_range(self, start: int, end: int)
 
+> ```
+
 - tokens: 请求的完整 prompt token ID 序列
 - length: 当前已经 Prefill 完成的 token 数，也就是有效 KV 前缀长度，通常来自 request.num_prefilled_tokens
 - event: GPU 写入完成事件，通常是 CUDA event。它表示对应的 KV 写入操作是否已经完成,`query()` 方法是无阻塞方法，用于检查事件是否完成。

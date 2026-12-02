@@ -97,6 +97,13 @@ StageEngine._step_async_speculative():
 			-> self._pending_speculative.append(ticket)
 			-> self._apply_update(self.scheduler.update_after_submission(batch))
 				# speculative round 在 device 上提交后，先推进 host 侧提交状态
+		-> elif batch.is_mixed:
+			-> 从 batch 中拆出 speculative SchedulerOutput 和 prompt/recurrent SchedulerOutput
+			-> ticket = self.executor.submit_mixed_speculative(speculative, prompt)
+			-> self._pending_speculative.append(ticket)
+			-> outputs.extend(self._update(prompt, None))
+			-> self._apply_update(self.scheduler.update_after_submission(speculative))
+				# prompt 子批在提交后只推进 prefill；speculative 子批保留异步 round ticket
 		-> else:
 			-> ticket = self.executor.submit(batch)
 			-> result = ticket.collect() if ticket.has_result else None
